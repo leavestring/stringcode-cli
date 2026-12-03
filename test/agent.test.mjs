@@ -421,6 +421,63 @@ test("feeds PowerShell timeout and checkpoint guidance back into the same turn",
   assert.deepEqual(ui.events.approvals.map(({ detail }) => detail.match(/Timeout: \d+ ms/)?.[0]), ["Timeout: 2000 ms", "Timeout: 5000 ms"])
 })
 
+test("feeds a failed file read back to the model and executes its alternate search", async (t) => {
+  const f = await fixture(t)
+  await writeFile(path.join(f.workspace.root, "notes-current.txt"), "Recovery fixture: current notes")
+  const mock = await provider(t, (body, res, count) => {
+    if (count === 1) return calls(res, "missing", "ReadFile", { path: "notes-old.txt" })
+    if (count === 2) {
+      const result = body.messages.findLast(({ role }) => role === "tool")
+      assert.equal(result?.tool_call_id, "missing")
+      assert.match(result.content, /^Tool error:[\s\S]*notes-old\.txt/)
+      return calls(res, "locate", "Glob", { pattern: "notes-*.txt" })
+    }
+    if (count === 3) {
+      assert.equal(lastTool(body), "notes-current.txt")
+      return calls(res, "read-current", "ReadFile", { path: lastTool(body) })
+    }
+    assert.equal(count, 4)
+    assert.match(lastTool(body), /Recovery fixture: current notes/)
+    sse(res, ready)
+  })
+  const ui = userInterface()
+  assert.equal(await runTurn(args(f, mock.config), "Find the current notes.", AbortSignal.timeout(15_000), ui), "complete")
+  assert.equal(mock.requests.length, 4)
+  assert.deepEqual(ui.events.tools.filter(({ state }) => state === "start").map(({ name }) => name), [
+    "ReadFile", "Glob", "ReadFile",
+  ])
+  assert.deepEqual(ui.events.approvals, [])
+  assert.equal(ui.events.text, "Done.")
+})
+
+test("stops repeated tool failures at the step limit without executing another tool", async (t) => {
+  const f = await fixture(t)
+  const mock = await provider(t, (body, res, count) => {
+    if (count > 1) {
+      const result = body.messages.findLast(({ role }) => role === "tool")
+      assert.equal(result?.tool_call_id, "failed-read-" + (count - 1))
+      assert.match(result.content, /^Tool error:[\s\S]*not-present\.txt/)
+    }
+    if (count <= 24) {
+      assert.ok(body.tools?.some(({ function: tool }) => tool.name === "ReadFile"))
+      return calls(res, "failed-read-" + count, "ReadFile", { path: "not-present.txt" })
+    }
+    assert.equal(count, 25)
+    assert.equal(body.tools, undefined)
+    assert.equal(body.tool_choice, undefined)
+    assert.match(body.messages[0].content, /The tool step limit has been reached/)
+    sse(res, { choices: [{ delta: { content: "Could not read the missing file." }, finish_reason: "stop" }] })
+  })
+  const ui = userInterface()
+  assert.equal(await runTurn(args(f, mock.config), "Read the requested file.", AbortSignal.timeout(15_000), ui), "limit")
+  assert.equal(mock.requests.length, 25)
+  assert.equal(ui.events.tools.filter(({ state }) => state === "start").length, 24)
+  assert.equal(ui.events.tools.filter(({ state }) => state === "result").length, 24)
+  assert.ok(ui.events.notices.some((notice) => /Step limit reached after 24 model requests/.test(notice)))
+  assert.equal(ui.events.text, "Could not read the missing file.")
+  assert.equal(f.session.events.at(-1).data.reason, "limit")
+})
+
 test("last-turn tool results stay paired when a provider reuses a tool ID in a later batch", async (t) => {
   const f = await fixture(t)
   const duplicateId = "reused-id"
